@@ -18,14 +18,20 @@
 
 package org.apache.hudi.client.functional;
 
+import org.apache.hudi.avro.model.HoodieCleanMetadata;
+import org.apache.hudi.client.HoodieWriteResult;
 import org.apache.hudi.client.SparkRDDWriteClient;
 import org.apache.hudi.client.bootstrap.ZeroCopyBootstrapPartitionRegistrar;
 import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
+import org.apache.hudi.common.model.HoodieCleaningPolicy;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
 import org.apache.hudi.common.table.TableSchemaResolver;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
+import org.apache.hudi.common.util.ExternalFilePathUtil;
+import org.apache.hudi.common.util.Option;
+import org.apache.hudi.config.HoodieCleanConfig;
 import org.apache.hudi.config.HoodieIndexConfig;
 import org.apache.hudi.config.HoodieWriteConfig;
 import org.apache.hudi.metadata.HoodieBackedTableMetadata;
@@ -56,6 +62,7 @@ import java.util.stream.Collectors;
 import static org.apache.hudi.index.HoodieIndex.IndexType.INMEMORY;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -229,6 +236,49 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     assertIds(table.where("id > 100"), 101, 102, 103);
     assertIds(table.where("name = 'name_102'"), 102);
     assertIds(table.where("datestr = '2022-01-01' and id >= 102"), 102, 103);
+  }
+
+  /**
+   * Replacing registered file groups (here by dropping the partition) makes them eligible to clean. The cleaner must
+   * remove them from the table without deleting the files where they live.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testCleanOfReplacedRegisteredFilesKeepsThem(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102, 103);
+    List<StoragePathInfo> hiveFiles = storage.listDirectEntries(new StoragePath(hivePath, "datestr=2022-01-01"));
+    writeRows(tablePath, metadataEnabled, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    String schema = tableSchema(tablePath);
+    register(tablePath, schema, metadataEnabled, false, hivePath, "datestr=2022-01-01");
+
+    HoodieWriteConfig cleanConfig = HoodieWriteConfig.newBuilder().withProperties(writeConfig(tablePath, schema, metadataEnabled, false).getProps())
+        .withCleanConfig(HoodieCleanConfig.newBuilder().withAutoClean(false)
+            .withCleanerPolicy(HoodieCleaningPolicy.KEEP_LATEST_FILE_VERSIONS).retainFileVersions(1).build())
+        .build();
+    HoodieCleanMetadata cleanMetadata;
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig)) {
+      String instantTime = client.startCommit(HoodieTimeline.REPLACE_COMMIT_ACTION);
+      HoodieWriteResult result = client.deletePartitions(Collections.singletonList("datestr=2022-01-01"), instantTime);
+      client.commit(instantTime, jsc.parallelize(result.getWriteStatuses().collect(), 1), Option.empty(),
+          HoodieTimeline.REPLACE_COMMIT_ACTION, result.getPartitionToReplaceFileIds(), Option.empty());
+      cleanMetadata = client.clean();
+    }
+
+    assertNotNull(cleanMetadata, "the replaced registered file groups are eligible to clean");
+    List<String> cleaned = cleanMetadata.getPartitionMetadata().get("datestr=2022-01-01").getSuccessDeleteFiles();
+    assertEquals(hiveFiles.stream().filter(file -> file.getPath().getName().endsWith(".parquet")).count(), cleaned.size(), cleaned.toString());
+    assertTrue(cleaned.stream().allMatch(ExternalFilePathUtil::isExternallyCreatedFile), cleaned.toString());
+    for (StoragePathInfo hiveFile : hiveFiles) {
+      assertTrue(storage.exists(hiveFile.getPath()), "registered file must not be deleted: " + hiveFile.getPath());
+    }
+    if (metadataEnabled) {
+      try (HoodieBackedTableMetadata tableMetadata = new HoodieBackedTableMetadata(context, storage, metadataConfig(true, false), tablePath, true)) {
+        assertTrue(tableMetadata.getAllFilesInPartition(new StoragePath(tablePath, "datestr=2022-01-01")).isEmpty());
+      }
+    }
+    assertIds(readTable(tablePath, metadataEnabled), 1);
   }
 
   private void register(String tablePath, String schema, boolean metadataEnabled, boolean statsEnabled, String externalBasePath, String... partitions) {
