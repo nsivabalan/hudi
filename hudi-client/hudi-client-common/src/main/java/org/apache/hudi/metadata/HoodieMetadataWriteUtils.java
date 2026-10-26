@@ -63,6 +63,7 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.SpillableMapBasedFileSystemView;
 import org.apache.hudi.common.table.view.SyncableFileSystemView;
+import org.apache.hudi.common.util.ExternalFilePathUtil;
 import org.apache.hudi.common.util.Functions;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.common.util.ValidationUtils;
@@ -450,6 +451,11 @@ public class HoodieMetadataWriteUtils {
   }
 
   private static StoragePathInfo getBaseFileStoragePathInfo(HoodieBaseFile baseFile) {
+    if (baseFile.getFileName().equals(baseFile.getFileId())) {
+      // An externally created file is named without its commit time and marker; restore the recorded name so it parses again.
+      String recordedFileName = ExternalFilePathUtil.appendCommitTimeAndExternalFileMarker(baseFile.getFileName(), baseFile.getCommitTime());
+      return new StoragePathInfo(new StoragePath(baseFile.getStoragePath().getParent(), recordedFileName), baseFile.getFileSize(), false, (short) 0, 0, 0);
+    }
     StoragePathInfo pathInfo = baseFile.getPathInfo();
     if (pathInfo != null) {
       return pathInfo;
@@ -502,9 +508,11 @@ public class HoodieMetadataWriteUtils {
           }
           fileSlice.getLogFiles().forEach(logFile -> consolidatedPathInfos.add(getLogFileStoragePathInfo(logFile)));
         });
+    // Files of a partition registered by zero copy bootstrap live outside the table, so the partition is not derived from their paths.
     SpillableMapBasedFileSystemView consolidatedFileSystemView = new SpillableMapBasedFileSystemView(
         tableMetadata, dataMetaClient, dataMetaClient.getActiveTimeline(),
-        consolidatedPathInfos, dataWriteConfig.getViewStorageConfig(), dataWriteConfig.getCommonConfig());
+        dataWriteConfig.getViewStorageConfig(), dataWriteConfig.getCommonConfig());
+    consolidatedFileSystemView.addFilesToView(partitionName, consolidatedPathInfos);
 
     // Collect column metadata for each file part of the latest merged file slice before the current instant time
     List<HoodieColumnRangeMetadata<Comparable>> fileColumnMetadata = partitionedWriteStat.stream()

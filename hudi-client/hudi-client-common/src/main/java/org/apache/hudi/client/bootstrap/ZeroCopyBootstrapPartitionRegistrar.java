@@ -21,6 +21,7 @@ package org.apache.hudi.client.bootstrap;
 import org.apache.hudi.client.BaseHoodieWriteClient;
 import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
+import org.apache.hudi.common.model.HoodieReplaceCommitMetadata;
 import org.apache.hudi.common.model.HoodieWriteStat;
 import org.apache.hudi.common.model.WriteOperationType;
 import org.apache.hudi.common.table.HoodieTableConfig;
@@ -87,21 +88,22 @@ public class ZeroCopyBootstrapPartitionRegistrar {
   }
 
   /**
-   * Rejects a commit that writes to a registered partition, other than the commit registering it.
+   * Rejects a commit that writes to a registered partition, other than the commit registering it or one replacing it.
    */
   public static void validateWrite(HoodieTableMetaClient metaClient, HoodieCommitMetadata metadata) {
     if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled() || "true".equals(metadata.getMetadata(REGISTRATION_KEY))) {
       return;
     }
-    validateWritePartitions(metaClient, metadata.getPartitionToWriteStats().keySet());
+    validateWritePartitions(metaClient, metadata.getPartitionToWriteStats().keySet(), metadata.getOperationType());
   }
 
   /**
    * Rejects a write to registered partitions before any of its records are routed to file groups. Otherwise an insert
-   * would be sized into a registered file as an update, and the file read to merge it.
+   * would be sized into a registered file as an update, and the file read to merge it. An overwrite is allowed: it
+   * replaces the registered files without reading them, and moves the partition under the table.
    */
-  public static void validateWritePartitions(HoodieTableMetaClient metaClient, Collection<String> partitionPaths) {
-    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+  public static void validateWritePartitions(HoodieTableMetaClient metaClient, Collection<String> partitionPaths, WriteOperationType operationType) {
+    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled() || WriteOperationType.isOverwrite(operationType)) {
       return;
     }
     ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(metaClient);
@@ -110,6 +112,28 @@ public class ZeroCopyBootstrapPartitionRegistrar {
         .collect(Collectors.toSet());
     if (!registeredPartitionsWritten.isEmpty()) {
       throw new HoodieException("Partitions " + registeredPartitionsWritten + " are registered by zero copy bootstrap and are read-only");
+    }
+  }
+
+  /**
+   * Unregisters the registered partitions an overwrite or a partition delete replaces, by writing a registry snapshot
+   * without them for its instant. Their files are left where they are; the cleaner later removes them from the table.
+   * <p>
+   * Must be called while holding the commit lock. The timeline is reloaded under it, so that the snapshot builds on the
+   * latest completed one, including one written by a concurrent overwrite.
+   */
+  public static void unregisterReplacedPartitions(HoodieTableMetaClient metaClient, HoodieCommitMetadata metadata, String instantTime) {
+    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled() || !(metadata instanceof HoodieReplaceCommitMetadata)
+        || metadata.getOperationType() == null || !metadata.getOperationType().isInsertOverwriteOrDeletePartition()) {
+      return;
+    }
+    HoodieTableMetaClient latestMetaClient = HoodieTableMetaClient.reload(metaClient);
+    ZeroCopyBootstrapRegistry registry = ZeroCopyBootstrapRegistry.load(latestMetaClient);
+    List<String> replacedPartitions = ((HoodieReplaceCommitMetadata) metadata).getPartitionToReplaceFileIds().keySet().stream()
+        .filter(registry::contains)
+        .collect(Collectors.toList());
+    if (!replacedPartitions.isEmpty()) {
+      registry.withoutPartitions(replacedPartitions).write(latestMetaClient, instantTime);
     }
   }
 

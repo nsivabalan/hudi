@@ -234,7 +234,7 @@ public abstract class BaseSparkCommitActionExecutor<T> extends
     log.info("Num spark partitions for inputRecords before triggering workload profile {}", inputRecordsWithClusteringUpdate.getNumPartitions());
 
     WorkloadProfile workloadProfile = prepareWorkloadProfile(inputRecordsWithClusteringUpdate);
-    ZeroCopyBootstrapPartitionRegistrar.validateWritePartitions(table.getMetaClient(), workloadProfile.getPartitionPaths());
+    ZeroCopyBootstrapPartitionRegistrar.validateWritePartitions(table.getMetaClient(), workloadProfile.getPartitionPaths(), operationType);
     Long sourceReadAndIndexDurationMs = null;
     if (sourceReadAndIndexTimer.isPresent()) {
       sourceReadAndIndexDurationMs = sourceReadAndIndexTimer.get().endTimer();

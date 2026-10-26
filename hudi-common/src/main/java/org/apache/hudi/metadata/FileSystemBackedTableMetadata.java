@@ -54,8 +54,10 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -263,7 +265,11 @@ public class FileSystemBackedTableMetadata extends AbstractHoodieTableMetadata {
             .collect(Collectors.toList()));
       }
     }
-    partitionPaths.addAll(getRegisteredPartitionPaths(relativePathPrefix, partitionFields, fullBoundExpr));
+    // While an overwrite of a registered partition is in flight, the partition is both under the table and registered.
+    Set<String> partitionsUnderTable = new HashSet<>(partitionPaths);
+    getRegisteredPartitionPaths(relativePathPrefix, partitionFields, fullBoundExpr).stream()
+        .filter(partition -> !partitionsUnderTable.contains(partition))
+        .forEach(partitionPaths::add);
     return partitionPaths;
   }
 

@@ -112,15 +112,42 @@ public class ZeroCopyBootstrapRegistry implements Serializable {
   }
 
   /**
+   * Returns the registry without the given partitions. Their files stay where they are.
+   */
+  public ZeroCopyBootstrapRegistry withoutPartitions(Collection<String> relativePartitionPaths) {
+    Map<String, Map<String, String>> updated = new HashMap<>(partitions);
+    relativePartitionPaths.forEach(updated::remove);
+    return new ZeroCopyBootstrapRegistry(updated);
+  }
+
+  /**
    * Writes the registry as the snapshot of the given instant. It is seen by readers once the instant completes.
+   * A snapshot left by an earlier attempt to complete the same instant is replaced; readers never saw it.
    */
   public void write(HoodieTableMetaClient metaClient, String instantTime) {
     Map<String, Object> content = new HashMap<>();
     content.put(VERSION_KEY, VERSION);
     content.put(PARTITIONS_KEY, partitions);
     byte[] bytes = JsonUtils.toString(content).getBytes(StandardCharsets.UTF_8);
+    deleteSnapshot(metaClient, instantTime);
     StoragePath path = new StoragePath(folder(metaClient.getBasePath()), instantTime + ".json");
     metaClient.getStorage().createImmutableFileInPath(path, Option.of(HoodieInstantWriter.convertByteArrayToWriter(bytes)));
+  }
+
+  /**
+   * Deletes the snapshot of an instant being rolled back, if any. Must happen before the instant leaves the timeline:
+   * a snapshot whose instant is older than the active timeline is taken as completed.
+   */
+  public static void deleteSnapshot(HoodieTableMetaClient metaClient, String instantTime) {
+    if (!metaClient.getTableConfig().isZeroCopyBootstrapEnabled()) {
+      return;
+    }
+    StoragePath path = new StoragePath(folder(metaClient.getBasePath()), instantTime + ".json");
+    try {
+      metaClient.getStorage().deleteFile(path);
+    } catch (IOException e) {
+      throw new HoodieIOException("Failed to delete " + path, e);
+    }
   }
 
   public boolean isEmpty() {

@@ -78,6 +78,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
 
   private static final String TABLE_NAME = "hudi_table";
+  private static final String REGISTERED_PARTITION = "datestr=2022-01-01";
   private static final StructType TABLE_SCHEMA = new StructType()
       .add("id", DataTypes.IntegerType)
       .add("name", DataTypes.StringType)
@@ -228,57 +229,136 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
     writeRows(tablePath, true, true, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"), RowFactory.create(2, "bob", "2026-10-02"));
     register(tablePath, tableSchema(tablePath), true, true, hivePath, "datestr=2022-01-01");
 
-    Dataset<Row> table = sparkSession.read().format("hudi")
-        .option(HoodieMetadataConfig.ENABLE.key(), "true")
-        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true")
-        .option("hoodie.enable.data.skipping", "true")
-        .load(tablePath);
+    Dataset<Row> table = readWithDataSkipping(tablePath);
     assertIds(table.where("id > 100"), 101, 102, 103);
     assertIds(table.where("name = 'name_102'"), 102);
     assertIds(table.where("datestr = '2022-01-01' and id >= 102"), 102, 103);
   }
 
   /**
-   * Replacing registered file groups (here by dropping the partition) makes them eligible to clean. The cleaner must
-   * remove them from the table without deleting the files where they live.
+   * Dropping a registered partition unregisters it. The cleaner then removes its replaced file groups from the table
+   * without deleting the files where they live.
    */
   @ParameterizedTest
   @ValueSource(booleans = {true, false})
-  public void testCleanOfReplacedRegisteredFilesKeepsThem(boolean metadataEnabled) throws Exception {
+  public void testDeletePartitionUnregistersRegisteredPartition(boolean metadataEnabled) throws Exception {
     String tablePath = tablePath();
     String hivePath = hivePath();
-    writeHivePartition(hivePath, "datestr=2022-01-01", 101, 102, 103);
-    List<StoragePathInfo> hiveFiles = storage.listDirectEntries(new StoragePath(hivePath, "datestr=2022-01-01"));
-    writeRows(tablePath, metadataEnabled, false, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
-    String schema = tableSchema(tablePath);
-    register(tablePath, schema, metadataEnabled, false, hivePath, "datestr=2022-01-01");
+    List<StoragePathInfo> hiveFiles = givenRegisteredAndNativePartition(tablePath, hivePath, metadataEnabled, false);
+    HoodieWriteConfig cleanConfig = cleanConfig(tablePath, metadataEnabled, false);
 
-    HoodieWriteConfig cleanConfig = HoodieWriteConfig.newBuilder().withProperties(writeConfig(tablePath, schema, metadataEnabled, false).getProps())
-        .withCleanConfig(HoodieCleanConfig.newBuilder().withAutoClean(false)
-            .withCleanerPolicy(HoodieCleaningPolicy.KEEP_LATEST_FILE_VERSIONS).retainFileVersions(1).build())
-        .build();
     HoodieCleanMetadata cleanMetadata;
     try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig)) {
       String instantTime = client.startCommit(HoodieTimeline.REPLACE_COMMIT_ACTION);
-      HoodieWriteResult result = client.deletePartitions(Collections.singletonList("datestr=2022-01-01"), instantTime);
+      HoodieWriteResult result = client.deletePartitions(Collections.singletonList(REGISTERED_PARTITION), instantTime);
       client.commit(instantTime, jsc.parallelize(result.getWriteStatuses().collect(), 1), Option.empty(),
           HoodieTimeline.REPLACE_COMMIT_ACTION, result.getPartitionToReplaceFileIds(), Option.empty());
+      assertFalse(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).contains(REGISTERED_PARTITION));
+      assertIds(readTable(tablePath, metadataEnabled), 1);
       cleanMetadata = client.clean();
     }
 
-    assertNotNull(cleanMetadata, "the replaced registered file groups are eligible to clean");
-    List<String> cleaned = cleanMetadata.getPartitionMetadata().get("datestr=2022-01-01").getSuccessDeleteFiles();
-    assertEquals(hiveFiles.stream().filter(file -> file.getPath().getName().endsWith(".parquet")).count(), cleaned.size(), cleaned.toString());
-    assertTrue(cleaned.stream().allMatch(ExternalFilePathUtil::isExternallyCreatedFile), cleaned.toString());
+    if (metadataEnabled) {
+      // The metadata table still lists the replaced files until they are cleaned; without it nothing lists them.
+      assertNotNull(cleanMetadata, "the replaced registered file groups are eligible to clean");
+      List<String> cleaned = cleanMetadata.getPartitionMetadata().get(REGISTERED_PARTITION).getSuccessDeleteFiles();
+      assertEquals(parquetFileCount(hiveFiles), cleaned.size(), cleaned.toString());
+      assertTrue(cleaned.stream().allMatch(ExternalFilePathUtil::isExternallyCreatedFile), cleaned.toString());
+      assertTrue(metadataTableFiles(tablePath, REGISTERED_PARTITION).isEmpty());
+    }
+    assertHiveFilesExist(hiveFiles);
+    assertIds(readTable(tablePath, metadataEnabled), 1);
+  }
+
+  /**
+   * Overwriting a registered partition writes it under the table and unregisters it. The registered files are replaced
+   * without being read, and the cleaner later removes them from the table without deleting them.
+   */
+  @ParameterizedTest
+  @ValueSource(booleans = {true, false})
+  public void testInsertOverwriteOfRegisteredPartition(boolean metadataEnabled) throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    List<StoragePathInfo> hiveFiles = givenRegisteredAndNativePartition(tablePath, hivePath, metadataEnabled, metadataEnabled);
+
+    writeRows(tablePath, metadataEnabled, metadataEnabled, "insert_overwrite", SaveMode.Append, RowFactory.create(201, "bob", "2022-01-01"));
+
+    assertFalse(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).contains(REGISTERED_PARTITION));
+    assertTrue(storage.exists(new StoragePath(tablePath, REGISTERED_PARTITION)), "the partition is now under the table");
+    assertHiveFilesExist(hiveFiles);
+    assertIds(readTable(tablePath, metadataEnabled), 1, 201);
+    assertIds(readTable(tablePath, metadataEnabled).where("datestr = '2022-01-01'"), 201);
+    if (metadataEnabled) {
+      assertIds(readWithDataSkipping(tablePath).where("id > 100"), 201);
+    }
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, metadataEnabled, metadataEnabled))) {
+      client.clean();
+    }
+    assertHiveFilesExist(hiveFiles);
+    if (metadataEnabled) {
+      List<StoragePathInfo> files = metadataTableFiles(tablePath, REGISTERED_PARTITION);
+      assertFalse(files.isEmpty());
+      assertTrue(files.stream().noneMatch(file -> ExternalFilePathUtil.isExternallyCreatedFile(file.getPath().getName())), files.toString());
+    }
+    assertIds(readTable(tablePath, metadataEnabled), 1, 201);
+  }
+
+  /**
+   * A partition delete that fails after writing its registry snapshot leaves the snapshot for a pending instant. Rolling
+   * it back deletes the snapshot, so the partition stays registered even once the instant is older than the timeline.
+   */
+  @Test
+  public void testRollbackOfUnregisteringCommitDeletesItsSnapshot() throws Exception {
+    String tablePath = tablePath();
+    String hivePath = hivePath();
+    givenRegisteredAndNativePartition(tablePath, hivePath, true, false);
+
+    try (SparkRDDWriteClient<?> client = new SparkRDDWriteClient<>(context, cleanConfig(tablePath, true, false))) {
+      String instantTime = client.startCommit(HoodieTimeline.REPLACE_COMMIT_ACTION);
+      client.deletePartitions(Collections.singletonList(REGISTERED_PARTITION), instantTime);
+      HoodieTableMetaClient metaClient = reloadMetaClient(tablePath);
+      ZeroCopyBootstrapRegistry.load(metaClient).withoutPartitions(Collections.singletonList(REGISTERED_PARTITION)).write(metaClient, instantTime);
+      StoragePath snapshot = new StoragePath(tablePath, HoodieTableMetaClient.ZERO_COPY_BOOTSTRAP_FOLDER_PATH + "/" + instantTime + ".json");
+      assertTrue(storage.exists(snapshot));
+
+      client.rollback(instantTime);
+
+      assertFalse(storage.exists(snapshot));
+    }
+    assertTrue(ZeroCopyBootstrapRegistry.load(reloadMetaClient(tablePath)).contains(REGISTERED_PARTITION));
+    assertIds(readTable(tablePath, true), 1, 101, 102, 103);
+  }
+
+  private List<StoragePathInfo> givenRegisteredAndNativePartition(String tablePath, String hivePath, boolean metadataEnabled, boolean statsEnabled)
+      throws Exception {
+    writeHivePartition(hivePath, REGISTERED_PARTITION, 101, 102, 103);
+    writeRows(tablePath, metadataEnabled, statsEnabled, SaveMode.Overwrite, RowFactory.create(1, "alice", "2026-10-01"));
+    register(tablePath, tableSchema(tablePath), metadataEnabled, statsEnabled, hivePath, REGISTERED_PARTITION);
+    return storage.listDirectEntries(new StoragePath(hivePath, REGISTERED_PARTITION));
+  }
+
+  private HoodieWriteConfig cleanConfig(String tablePath, boolean metadataEnabled, boolean statsEnabled) throws Exception {
+    return HoodieWriteConfig.newBuilder().withProperties(writeConfig(tablePath, tableSchema(tablePath), metadataEnabled, statsEnabled).getProps())
+        .withCleanConfig(HoodieCleanConfig.newBuilder().withAutoClean(false)
+            .withCleanerPolicy(HoodieCleaningPolicy.KEEP_LATEST_FILE_VERSIONS).retainFileVersions(1).build())
+        .build();
+  }
+
+  private List<StoragePathInfo> metadataTableFiles(String tablePath, String partition) throws Exception {
+    try (HoodieBackedTableMetadata tableMetadata = new HoodieBackedTableMetadata(context, storage, metadataConfig(true, false), tablePath, true)) {
+      return tableMetadata.getAllFilesInPartition(new StoragePath(tablePath, partition));
+    }
+  }
+
+  private void assertHiveFilesExist(List<StoragePathInfo> hiveFiles) throws IOException {
     for (StoragePathInfo hiveFile : hiveFiles) {
       assertTrue(storage.exists(hiveFile.getPath()), "registered file must not be deleted: " + hiveFile.getPath());
     }
-    if (metadataEnabled) {
-      try (HoodieBackedTableMetadata tableMetadata = new HoodieBackedTableMetadata(context, storage, metadataConfig(true, false), tablePath, true)) {
-        assertTrue(tableMetadata.getAllFilesInPartition(new StoragePath(tablePath, "datestr=2022-01-01")).isEmpty());
-      }
-    }
-    assertIds(readTable(tablePath, metadataEnabled), 1);
+  }
+
+  private static long parquetFileCount(List<StoragePathInfo> files) {
+    return files.stream().filter(file -> file.getPath().getName().endsWith(".parquet")).count();
   }
 
   private void register(String tablePath, String schema, boolean metadataEnabled, boolean statsEnabled, String externalBasePath, String... partitions) {
@@ -344,13 +424,25 @@ public class TestZeroCopyBootstrapRead extends HoodieClientTestBase {
         .load(tablePath);
   }
 
+  private Dataset<Row> readWithDataSkipping(String tablePath) {
+    return sparkSession.read().format("hudi")
+        .option(HoodieMetadataConfig.ENABLE.key(), "true")
+        .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), "true")
+        .option("hoodie.enable.data.skipping", "true")
+        .load(tablePath);
+  }
+
   private void writeRows(String tablePath, boolean metadataEnabled, boolean statsEnabled, SaveMode saveMode, Row... rows) {
+    writeRows(tablePath, metadataEnabled, statsEnabled, "insert", saveMode, rows);
+  }
+
+  private void writeRows(String tablePath, boolean metadataEnabled, boolean statsEnabled, String operation, SaveMode saveMode, Row... rows) {
     sparkSession.createDataFrame(Arrays.asList(rows), TABLE_SCHEMA).write().format("hudi")
         .option("hoodie.table.name", TABLE_NAME)
         .option("hoodie.datasource.write.recordkey.field", "id")
         .option("hoodie.datasource.write.partitionpath.field", "datestr")
         .option("hoodie.datasource.write.hive_style_partitioning", "true")
-        .option("hoodie.datasource.write.operation", "insert")
+        .option("hoodie.datasource.write.operation", operation)
         .option("hoodie.embed.timeline.server", "false")
         .option(HoodieMetadataConfig.ENABLE.key(), String.valueOf(metadataEnabled))
         .option(HoodieMetadataConfig.ENABLE_METADATA_INDEX_COLUMN_STATS.key(), String.valueOf(statsEnabled))
