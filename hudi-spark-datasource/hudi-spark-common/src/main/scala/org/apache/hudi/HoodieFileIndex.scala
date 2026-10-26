@@ -20,6 +20,7 @@ package org.apache.hudi
 import org.apache.hudi.DataSourceWriteOptions.{PARTITIONPATH_FIELD, RECORDKEY_FIELD}
 import org.apache.hudi.HoodieFileIndex.{collectReferencedColumns, convertFilterForTimestampKeyGenerator, getConfigProperties, DataSkippingFailureMode}
 import org.apache.hudi.HoodieSparkConfUtils.getConfigValue
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry
 import org.apache.hudi.common.config.{HoodieConfig, HoodieMetadataConfig, TypedProperties}
 import org.apache.hudi.common.config.TimestampKeyGeneratorConfig.{TIMESTAMP_INPUT_DATE_FORMAT, TIMESTAMP_OUTPUT_DATE_FORMAT}
 import org.apache.hudi.common.model.{FileSlice, HoodieBaseFile, HoodieLogFile}
@@ -354,6 +355,7 @@ case class HoodieFileIndex(spark: SparkSession,
         // try using the PARTITION_STATS index to prune the partitions
         val prunedPartitionPaths = new PartitionStatsIndexSupport(spark, schema, rawHoodieSchema, metadataConfig, metaClient)
           .prunePartitions(this, dataFilters)
+          .map(_ ++ zeroCopyBootstrapPartitions)
         if (prunedPartitionPaths.nonEmpty) {
           try {
             (true, prunedPartitionPaths.get.map(e => convertToPartitionPath(e)).toSeq)
@@ -367,7 +369,7 @@ case class HoodieFileIndex(spark: SparkSession,
           lazy val filterReferencedColumns = collectReferencedColumns(spark, dataFilters, schema)
           val exprIndexPrunedPartitionsOpt = expressionIndexSupport.prunePartitions(this, dataFilters, filterReferencedColumns)
           if (exprIndexPrunedPartitionsOpt.nonEmpty) {
-            (true, exprIndexPrunedPartitionsOpt.get.map(e => convertToPartitionPath(e)).toSeq)
+            (true, (exprIndexPrunedPartitionsOpt.get ++ zeroCopyBootstrapPartitions).map(e => convertToPartitionPath(e)).toSeq)
           } else {
             // Cannot use expression index for pruning partitions,
             // fall back to listing all partitions
@@ -388,6 +390,13 @@ case class HoodieFileIndex(spark: SparkSession,
       { case (partition, fileSlices) =>
         (Option.apply(partition), fileSlices.asScala.map(f => f.withLogFiles(includeLogFiles)).toSeq) }).toSeq)
   }
+
+  /**
+   * Partitions registered by zero copy bootstrap have no stats, so pruning by partition stats or an expression index
+   * would drop them. They are always kept as candidates.
+   */
+  private def zeroCopyBootstrapPartitions: Set[String] =
+    ZeroCopyBootstrapRegistry.load(metaClient).getPartitionPaths.asScala.toSet
 
   private def getExpressionIndexSupport: ExpressionIndexSupport = {
     indicesSupport.find(indexSupport => indexSupport.isInstanceOf[ExpressionIndexSupport]).get.asInstanceOf[ExpressionIndexSupport]

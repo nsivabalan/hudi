@@ -22,6 +22,7 @@ import org.apache.hudi.avro.model.HoodieMetadataBloomFilter;
 import org.apache.hudi.avro.model.HoodieMetadataColumnStats;
 import org.apache.hudi.common.bloom.BloomFilter;
 import org.apache.hudi.common.bloom.BloomFilterFactory;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.config.HoodieMetadataConfig;
 import org.apache.hudi.common.config.metrics.HoodieMetricsConfig;
 import org.apache.hudi.common.data.HoodieData;
@@ -75,6 +76,7 @@ public abstract class BaseTableMetadata extends AbstractHoodieTableMetadata {
   protected boolean isMetadataTableInitialized;
   protected final boolean hiveStylePartitioningEnabled;
   protected final boolean urlEncodePartitioningEnabled;
+  private transient volatile ZeroCopyBootstrapRegistry zeroCopyBootstrapRegistry;
 
   protected BaseTableMetadata(HoodieEngineContext engineContext,
                               HoodieStorage storage,
@@ -302,7 +304,7 @@ public abstract class BaseTableMetadata extends AbstractHoodieTableMetadata {
         .map(metadataPayload -> {
           checkForSpuriousDeletes(metadataPayload, recordKey);
           try {
-            return metadataPayload.getFileList(dataMetaClient.getStorage(), partitionPath);
+            return metadataPayload.getFileList(dataMetaClient.getStorage(), resolveFilesDirectory(relativePartitionPath, partitionPath));
           } catch (Exception e) {
             throw new HoodieException("Failed to extract file-pathInfoList from the payload", e);
           }
@@ -349,7 +351,8 @@ public abstract class BaseTableMetadata extends AbstractHoodieTableMetadata {
               HoodieMetadataPayload metadataPayload = e.getValue();
               checkForSpuriousDeletes(metadataPayload, partitionId);
 
-              List<StoragePathInfo> files = metadataPayload.getFileList(dataMetaClient.getStorage(), partitionPath);
+              String relativePartitionPath = NON_PARTITIONED_NAME.equals(partitionId) ? "" : partitionId;
+              List<StoragePathInfo> files = metadataPayload.getFileList(dataMetaClient.getStorage(), resolveFilesDirectory(relativePartitionPath, partitionPath));
               return Pair.of(partitionPath.toString(), files);
             })
             .collect(Collectors.toMap(Pair::getKey, Pair::getValue));
@@ -357,6 +360,17 @@ public abstract class BaseTableMetadata extends AbstractHoodieTableMetadata {
     log.info("Listed files in {} partitions from metadata", partitionPaths.size());
 
     return partitionPathToFilesMap;
+  }
+
+  /**
+   * The metadata table records a file by its name alone. Files of a partition registered by zero copy bootstrap live
+   * under the base path it was registered from rather than under the table.
+   */
+  private StoragePath resolveFilesDirectory(String relativePartitionPath, StoragePath partitionPath) {
+    if (zeroCopyBootstrapRegistry == null) {
+      zeroCopyBootstrapRegistry = ZeroCopyBootstrapRegistry.load(dataMetaClient);
+    }
+    return zeroCopyBootstrapRegistry.getFilesDirectory(relativePartitionPath).orElse(partitionPath);
   }
 
   /**

@@ -27,6 +27,7 @@ import org.apache.hudi.avro.model.HoodieRollbackMetadata;
 import org.apache.hudi.client.BaseHoodieWriteClient;
 import org.apache.hudi.client.RunsTableService;
 import org.apache.hudi.client.WriteStatus;
+import org.apache.hudi.common.bootstrap.ZeroCopyBootstrapRegistry;
 import org.apache.hudi.common.data.HoodieData;
 import org.apache.hudi.common.data.HoodieListData;
 import org.apache.hudi.common.engine.EngineType;
@@ -652,6 +653,13 @@ public abstract class HoodieBackedTableMetadataWriter<I, O> implements HoodieTab
     if (totalZeroSizeFiles > 0) {
       final long zeroSizeCount = totalZeroSizeFiles;
       metrics.ifPresent(m -> m.incrementMetric(HoodieMetadataMetrics.SKIPPED_ZERO_SIZE_FILES_ON_INITIALIZE_STR, zeroSizeCount));
+    }
+
+    // partitions registered by zero copy bootstrap have nothing under the table; their files are listed where they live
+    ZeroCopyBootstrapRegistry zeroCopyBootstrapRegistry = ZeroCopyBootstrapRegistry.load(dataMetaClient);
+    for (String partition : zeroCopyBootstrapRegistry.getPartitionPaths()) {
+      partitionsToBootstrap.add(new DirectoryInfo(partition, zeroCopyBootstrapRegistry.listFiles(dataMetaClient.getStorage(), partition),
+          initializationTime, pendingDataInstants, false, skipZeroSizeFiles));
     }
     return partitionsToBootstrap;
   }
